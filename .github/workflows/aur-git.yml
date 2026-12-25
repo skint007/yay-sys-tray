@@ -1,20 +1,29 @@
 name: Publish AUR (git)
 
 # Publishes the source package (yay-sys-tray-git), which tracks master HEAD.
-# Fires on push to master (rolling); the version tag publishes -bin via build.yml.
+# Fires once the Build workflow has passed for a push to master (rolling); the
+# version tag publishes -bin via build.yml.
 # Required secrets: AUR_SSH_PRIVATE_KEY, AUR_EMAIL
 
 on:
-  push:
+  workflow_run:
+    workflows: [Build]
+    types: [completed]
     branches: [master]
 
 jobs:
   aur:
+    # Pull requests from a branch named master also match the filter above, so
+    # the event is checked as well.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push'
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0  # needed for accurate git rev-list --count
 
       - name: Compute pkgver
