@@ -49,3 +49,10 @@ libloading = "0.7"
 # The same version tauri uses, for ending the hidden window's web process.
 webkit2gtk = "2.0"
 libc = "0.2"
+
+# Not `panic = "abort"`: a host check that panics must be reported as a failed
+# host, not take the app down.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
