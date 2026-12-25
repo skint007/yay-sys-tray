@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AppConfig, FullCheckResult } from "./types";
+import type { AppConfig, Fleet, LaunchRequest, Session, View } from "./types";
 
 export async function getConfig(): Promise<AppConfig> {
   return invoke("get_config");
@@ -9,56 +9,34 @@ export async function saveConfig(config: AppConfig): Promise<void> {
   return invoke("save_config", { config });
 }
 
-export async function getCheckResult(): Promise<FullCheckResult | null> {
-  return invoke("get_check_result");
+export async function getFleet(): Promise<Fleet> {
+  return invoke("get_fleet");
 }
 
-export async function runLocalUpdate(restart: boolean): Promise<void> {
-  return invoke("run_local_update", { restart });
+/** Open a terminal on a run. Rejects with the reason if nothing was launched. */
+export async function launch(request: LaunchRequest): Promise<void> {
+  return invoke("launch", { request });
 }
 
-export async function runRemoteUpdate(
-  hostname: string,
-  restart: boolean,
-): Promise<void> {
-  return invoke("run_remote_update", { hostname, restart });
+export async function getSession(): Promise<Session> {
+  return invoke("get_session");
 }
 
-export async function runLocalUpdatePackages(
-  packages: string[],
-  restart: boolean,
-): Promise<void> {
-  return invoke("run_local_update_packages", { packages, restart });
+/** The page is laid out for its view and can be shown. */
+export async function windowReady(): Promise<void> {
+  return invoke("window_ready");
 }
 
-export async function runRemoteUpdatePackages(
-  hostname: string,
-  packages: string[],
-  restart: boolean,
-): Promise<void> {
-  return invoke("run_remote_update_packages", { hostname, packages, restart });
+export async function navigate(view: View): Promise<void> {
+  return invoke("navigate", { view });
 }
 
-export async function runUpdateSelected(
-  hostnames: string[],
-  restart: boolean,
-): Promise<void> {
-  return invoke("run_update_selected", { hostnames, restart });
+export async function goBack(): Promise<void> {
+  return invoke("go_back");
 }
 
-export async function runRemove(
-  packageName: string,
-  flags: string,
-): Promise<void> {
-  return invoke("run_remove", { package: packageName, flags });
-}
-
-export async function runRemoteRemove(
-  hostname: string,
-  packageName: string,
-  flags: string,
-): Promise<void> {
-  return invoke("run_remote_remove", { hostname, package: packageName, flags });
+export async function closeWindow(): Promise<void> {
+  return invoke("close_window");
 }
 
 export async function isArchLinux(): Promise<boolean> {

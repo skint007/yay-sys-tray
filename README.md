@@ -32,32 +32,29 @@ A lightweight system tray application for monitoring package updates on Arch Lin
 
 ## Install
 
-### Download Binary
-
-Pre-built binaries for Linux, macOS, and Windows are available on the [Releases](https://github.com/skint007/yay-sys-tray/releases) page.
-
-**macOS:** The binary is unsigned. After downloading, remove the quarantine attribute:
-
-```sh
-xattr -d com.apple.quarantine yay-sys-tray-macos
-chmod +x yay-sys-tray-macos
-```
-
 ### From the AUR (Arch Linux)
 
 ```sh
-yay -S yay-sys-tray-git
+yay -S yay-sys-tray-bin   # prebuilt
+yay -S yay-sys-tray-git   # built from the latest master
 ```
+
+### Download Binary
+
+A prebuilt Linux x86_64 binary is attached to each [release](https://github.com/skint007/yay-sys-tray/releases).
 
 ### From Source
 
-Requires Python 3.12+ and PyQt6. On Arch Linux, also install `pacman-contrib` and `yay`.
+Requires Rust, Node.js, pnpm and the [Tauri system dependencies](https://tauri.app/start/prerequisites/). On Arch Linux, also install `pacman-contrib` and `yay`.
 
 ```sh
 git clone https://github.com/skint007/yay-sys-tray.git
 cd yay-sys-tray
-pip install .
+pnpm install
+pnpm tauri build --no-bundle
 ```
+
+The binary is written to `src-tauri/target/release/yay-sys-tray`.
 
 ## Usage
 

@@ -66,6 +66,17 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Check the frontend
+        run: pnpm run check
+
+      - name: Run frontend tests
+        run: pnpm run test
+
+      - name: Lint shell scripts
+        # These run on other people's machines over SSH, embedded in the binary
+        # where neither the compiler nor clippy can see into them.
+        run: shellcheck src-tauri/src/scripts/*.sh
+
       - name: Run Rust tests
         # The AUR check compares versions with a port of libalpm's vercmp, and a
         # wrong answer there shows as "up to date" rather than as a failure.

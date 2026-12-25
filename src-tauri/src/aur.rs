@@ -22,7 +22,6 @@ use serde::Deserialize;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::time::Duration;
-use tokio::process::Command;
 
 const RPC_URL: &str = "https://aur.archlinux.org/rpc/v5/info";
 
@@ -67,7 +66,7 @@ struct RpcPackage {
 /// Every non-blank line must parse. Skipping the odd unparseable one would drop
 /// that package from the comparison silently, and a package that is never
 /// checked looks exactly like a package that is up to date.
-pub fn parse_foreign_packages(stdout: &str) -> Result<Vec<(String, String)>, String> {
+fn parse_foreign_packages(stdout: &str) -> Result<Vec<(String, String)>, String> {
     stdout
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -83,44 +82,7 @@ pub fn parse_foreign_packages(stdout: &str) -> Result<Vec<(String, String)>, Str
         .collect()
 }
 
-/// Packages installed from outside the sync databases — the AUR ones, plus any
-/// locally built packages (which the AUR simply won't know about).
-async fn foreign_packages() -> Result<Vec<(String, String)>, String> {
-    let output = Command::new("pacman")
-        .arg("-Qm")
-        .output()
-        .await
-        .map_err(|e| format!("Failed to run pacman -Qm: {e}"))?;
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    match interpret_qm_output(
-        output.status.code(),
-        &String::from_utf8_lossy(&output.stdout),
-    ) {
-        QmOutcome::Packages(packages) => Ok(packages),
-        QmOutcome::Failed(reason) => Err(match stderr.trim() {
-            "" => reason,
-            detail => format!("{reason}: {detail}"),
-        }),
-        // Confirm the empty result before believing it. If pacman can list the
-        // local database at all then it was readable, so "no foreign packages"
-        // is the truth rather than a failure wearing the same exit status.
-        QmOutcome::NoMatches => {
-            if local_db_is_readable().await {
-                Ok(Vec::new())
-            } else {
-                Err(match stderr.trim() {
-                    "" => "pacman could not read the local package database".to_string(),
-                    detail => format!("pacman -Qm failed: {detail}"),
-                })
-            }
-        }
-    }
-}
-
-/// What a `pacman -Qm` run reported. Public so the remote (SSH) check can
-/// apply the same rules to a host's output as the local check does.
+/// What a `pacman -Qm` run reported.
 #[derive(Debug, PartialEq)]
 pub enum QmOutcome {
     Packages(Vec<(String, String)>),
@@ -153,92 +115,146 @@ pub fn interpret_qm_output(exit_code: Option<i32>, stdout: &str) -> QmOutcome {
     }
 }
 
-/// Whether pacman can read the local package database at all. Used to tell a
-/// genuinely empty `-Qm` result apart from a database it couldn't open, which
-/// pacman reports with the same exit status.
-async fn local_db_is_readable() -> bool {
-    Command::new("pacman")
-        .arg("-Qq")
-        .output()
-        .await
-        .map(|out| out.status.success())
-        .unwrap_or(false)
+/// The AUR's current versions, shared by every host in one scan.
+///
+/// Fleets run largely the same foreign packages, so each name is asked for once
+/// however many hosts have it installed. A failure is shared as well: the AUR
+/// is queried from this machine, so an outage for one host is an outage for all
+/// of them, and letting each wait out its own timeout would only add up.
+pub struct AurLookup(tokio::sync::Mutex<Known>);
+
+#[derive(Default)]
+struct Known {
+    client: Option<reqwest::Client>,
+    /// `None` for a name the AUR was asked about and doesn't have.
+    versions: HashMap<String, Option<String>>,
+    failure: Option<String>,
 }
 
-/// Ask the AUR for the current version of each named package. Names the AUR
-/// doesn't know are simply absent from the returned map.
-async fn fetch_aur_versions(names: &[String]) -> Result<HashMap<String, String>, String> {
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("yay-sys-tray/", env!("CARGO_PKG_VERSION")))
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
-
-    let mut versions = HashMap::new();
-    for chunk in names.chunks(BATCH_SIZE) {
-        // POST rather than GET: the query form has no practical length limit,
-        // so package counts never need a second encoding strategy.
-        let form: Vec<(&str, &str)> = chunk.iter().map(|n| ("arg[]", n.as_str())).collect();
-        let response = client
-            .post(RPC_URL)
-            .form(&form)
-            .send()
-            .await
-            .map_err(|e| format!("AUR request failed: {e}"))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            return Err(format!("AUR returned HTTP {status}"));
-        }
-
-        let body: RpcResponse = response
-            .json()
-            .await
-            .map_err(|e| format!("AUR returned unreadable JSON: {e}"))?;
-
-        if body.kind == "error" {
-            let msg = body.error.unwrap_or_else(|| "unknown error".to_string());
-            return Err(format!("AUR error: {msg}"));
-        }
-
-        for pkg in body.results {
-            versions.insert(pkg.name, pkg.version);
-        }
+impl AurLookup {
+    pub fn new() -> Self {
+        Self(tokio::sync::Mutex::new(Known::default()))
     }
-    Ok(versions)
+
+    /// A lookup that already has its answers and never touches the network.
+    #[cfg(test)]
+    pub fn answering(versions: &[(&str, Option<&str>)], failure: Option<&str>) -> Self {
+        Self(tokio::sync::Mutex::new(Known {
+            client: None,
+            versions: versions
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.map(String::from)))
+                .collect(),
+            failure: failure.map(String::from),
+        }))
+    }
+
+    /// Which of a host's foreign packages have a newer version in the AUR.
+    ///
+    /// The package list may come from any host, but the query and the version
+    /// comparison happen here, so a monitored host needs neither yay nor its
+    /// own route to the AUR.
+    ///
+    /// Errors are returned rather than swallowed: an unreachable AUR must not
+    /// look the same as "no AUR updates".
+    pub async fn updates_for(
+        &self,
+        installed: Vec<(String, String)>,
+    ) -> Result<Vec<UpdateInfo>, String> {
+        if installed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Held across the request on purpose: hosts that arrive meanwhile are
+        // mostly after the same names, and find them answered.
+        let mut known = self.0.lock().await;
+        if let Some(failure) = &known.failure {
+            return Err(failure.clone());
+        }
+        let missing: Vec<String> = installed
+            .iter()
+            .filter(|(name, _)| !known.versions.contains_key(name))
+            .map(|(name, _)| name.clone())
+            .collect();
+        if !missing.is_empty() {
+            match known.fetch(&missing).await {
+                Ok(mut found) => {
+                    for name in missing {
+                        let version = found.remove(&name);
+                        known.versions.insert(name, version);
+                    }
+                }
+                Err(reason) => {
+                    known.failure = Some(reason.clone());
+                    return Err(reason);
+                }
+            }
+        }
+        Ok(newer_versions(installed, &known.versions))
+    }
 }
 
-/// Find AUR packages with a newer version available.
-///
-/// Errors are returned rather than swallowed: an unreachable AUR must not look
-/// the same as "no AUR updates", which is exactly how the old yay-based check
-/// failed.
-pub async fn check_aur_updates() -> Result<Vec<UpdateInfo>, String> {
-    updates_for_installed(foreign_packages().await?).await
+impl Known {
+    /// Ask the AUR for the current version of each named package. Names the AUR
+    /// doesn't know are simply absent from the returned map.
+    async fn fetch(&mut self, names: &[String]) -> Result<HashMap<String, String>, String> {
+        let client = match &self.client {
+            Some(client) => client.clone(),
+            None => {
+                let client = reqwest::Client::builder()
+                    .user_agent(concat!("yay-sys-tray/", env!("CARGO_PKG_VERSION")))
+                    .timeout(REQUEST_TIMEOUT)
+                    .build()
+                    .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+                self.client.insert(client).clone()
+            }
+        };
+
+        let mut versions = HashMap::new();
+        for chunk in names.chunks(BATCH_SIZE) {
+            // POST rather than GET: the query form has no practical length limit,
+            // so package counts never need a second encoding strategy.
+            let form: Vec<(&str, &str)> = chunk.iter().map(|n| ("arg[]", n.as_str())).collect();
+            let response = client
+                .post(RPC_URL)
+                .form(&form)
+                .send()
+                .await
+                .map_err(|e| format!("AUR request failed: {e}"))?;
+
+            let status = response.status();
+            if !status.is_success() {
+                return Err(format!("AUR returned HTTP {status}"));
+            }
+
+            let body: RpcResponse = response
+                .json()
+                .await
+                .map_err(|e| format!("AUR returned unreadable JSON: {e}"))?;
+
+            if body.kind == "error" {
+                let msg = body.error.unwrap_or_else(|| "unknown error".to_string());
+                return Err(format!("AUR error: {msg}"));
+            }
+
+            for pkg in body.results {
+                versions.insert(pkg.name, pkg.version);
+            }
+        }
+        Ok(versions)
+    }
 }
 
-/// Compare an already-gathered list of foreign packages against the AUR.
-///
-/// Split from [`check_aur_updates`] so remote hosts can reuse it: the package
-/// list comes back over SSH, but the AUR query and the version comparison
-/// happen here. A monitored host therefore needs neither yay nor its own route
-/// to the AUR.
-pub async fn updates_for_installed(
+fn newer_versions(
     installed: Vec<(String, String)>,
-) -> Result<Vec<UpdateInfo>, String> {
-    if installed.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let names: Vec<String> = installed.iter().map(|(name, _)| name.clone()).collect();
-    let latest = fetch_aur_versions(&names).await?;
-
+    latest: &HashMap<String, Option<String>>,
+) -> Vec<UpdateInfo> {
     let mut updates = Vec::new();
     for (name, current) in installed {
-        // Foreign packages missing from the response aren't in the AUR at all
-        // (locally built packages, debug packages split off during a build).
-        // There is nothing to compare against, so they're not out of date.
-        let Some(available) = latest.get(&name) else {
+        // Foreign packages the AUR doesn't have (locally built packages, debug
+        // packages split off during a build) have nothing to be compared
+        // against, so they're not out of date.
+        let Some(Some(available)) = latest.get(&name) else {
             continue;
         };
         if vercmp(available, &current) != Ordering::Greater {
@@ -246,16 +262,12 @@ pub async fn updates_for_installed(
         }
         updates.push(UpdateInfo {
             url: format!("https://aur.archlinux.org/packages/{name}"),
-            package: name,
-            old_version: current,
-            new_version: available.clone(),
-            description: String::new(),
             repository: AUR_REPO.to_string(),
+            ..UpdateInfo::new(&name, &current, available)
         });
     }
-
     updates.sort_by(|a, b| a.package.cmp(&b.package));
-    Ok(updates)
+    updates
 }
 
 /// Compare two pacman version strings, following libalpm's `alpm_pkg_vercmp`.
@@ -263,7 +275,7 @@ pub async fn updates_for_installed(
 /// Ported instead of shelling out to `vercmp` so a check doesn't spawn a
 /// process per installed package, and so the rules are pinned by the tests
 /// below instead of by another program's output.
-pub fn vercmp(a: &str, b: &str) -> Ordering {
+fn vercmp(a: &str, b: &str) -> Ordering {
     if a == b {
         return Ordering::Equal;
     }
@@ -559,5 +571,45 @@ mod tests {
             parse_foreign_packages(out).unwrap(),
             vec![("ai-memory-bin".to_string(), "1.17.1-1".to_string())]
         );
+    }
+
+    fn installed(packages: &[(&str, &str)]) -> Vec<(String, String)> {
+        packages.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn only_newer_aur_versions_are_updates() {
+        let aur = AurLookup::answering(
+            &[("newer", Some("2.0-1")), ("same", Some("1.0-1")), ("local-build", None)],
+            None,
+        );
+        let updates = tauri::async_runtime::block_on(aur.updates_for(installed(&[
+            ("newer", "1.0-1"),
+            ("same", "1.0-1"),
+            ("local-build", "1.0-1"),
+        ])))
+        .unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].package, "newer");
+        assert!(updates[0].is_aur());
+    }
+
+    #[test]
+    fn an_outage_is_reported_to_every_host_that_asks() {
+        // The second host must not wait out its own timeout, nor read as having
+        // no AUR updates.
+        let aur = AurLookup::answering(&[], Some("AUR returned HTTP 503"));
+        for _ in 0..2 {
+            let result =
+                tauri::async_runtime::block_on(aur.updates_for(installed(&[("a", "1.0-1")])));
+            assert_eq!(result.unwrap_err(), "AUR returned HTTP 503");
+        }
+    }
+
+    #[test]
+    fn a_host_without_foreign_packages_needs_no_answer() {
+        let aur = AurLookup::answering(&[], Some("AUR returned HTTP 503"));
+        let result = tauri::async_runtime::block_on(aur.updates_for(Vec::new()));
+        assert!(result.unwrap().is_empty());
     }
 }

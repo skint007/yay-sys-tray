@@ -9,61 +9,33 @@ fn config_path() -> PathBuf {
     config_dir.join("config.json")
 }
 
+/// Settings missing from the file take their value from [`Default`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
-    #[serde(default = "default_true")]
     pub check_interval_enabled: bool,
-    #[serde(default = "default_interval")]
     pub check_interval_minutes: u32,
-    #[serde(default = "default_notify")]
     pub notify: String,
-    #[serde(default)]
     pub terminal: String,
-    #[serde(default)]
     pub noconfirm: bool,
-    #[serde(default = "default_true")]
     pub hold_terminal: bool,
-    #[serde(default)]
     pub autostart: bool,
-    #[serde(default)]
     pub close_after_update: bool,
-    #[serde(default = "default_true")]
     pub animations: bool,
-    #[serde(default)]
     pub passwordless_updates: bool,
-    #[serde(default)]
     pub restart_delay_seconds: u32,
-    #[serde(default = "default_theme")]
-    pub theme: String,
-    #[serde(default)]
     pub tailscale_enabled: bool,
-    #[serde(default = "default_tags")]
     pub tailscale_tags: String,
-    #[serde(default = "default_timeout")]
     pub tailscale_timeout: u32,
-    #[serde(default)]
     pub tailscale_ssh_user: String,
-    #[serde(default)]
     pub scheduled_check_enabled: bool,
-    #[serde(default = "default_sched_day")]
     pub scheduled_check_day: u32,
-    #[serde(default = "default_sched_time")]
     pub scheduled_check_time: String,
-    /// Warn before updating only part of what's available — a partial upgrade
+    /// Warn before updating only part of what's available: a partial upgrade
     /// is the classic way to break an Arch install. Cleared by the dialog's
     /// "don't show this again".
-    #[serde(default = "default_true")]
     pub warn_partial_updates: bool,
 }
-
-fn default_interval() -> u32 { 60 }
-fn default_notify() -> String { "new_only".into() }
-fn default_true() -> bool { true }
-fn default_theme() -> String { "default".into() }
-fn default_tags() -> String { "server,arch".into() }
-fn default_timeout() -> u32 { 10 }
-fn default_sched_day() -> u32 { 5 }
-fn default_sched_time() -> String { "02:00".into() }
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -71,13 +43,13 @@ impl Default for AppConfig {
             check_interval_enabled: true,
             check_interval_minutes: 60,
             notify: "new_only".into(),
-            terminal: detect_terminal(),
+            // Filled in by `load`, which looks for an installed one.
+            terminal: String::new(),
             noconfirm: false,
             hold_terminal: true,
             autostart: false,
             close_after_update: false,
             animations: true,
-            theme: "default".into(),
             passwordless_updates: false,
             restart_delay_seconds: 0,
             tailscale_enabled: false,
@@ -94,16 +66,26 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn load() -> Self {
-        let path = config_path();
-        match fs::read_to_string(&path) {
-            Ok(contents) => {
-                let mut config: AppConfig =
-                    serde_json::from_str(&contents).unwrap_or_default();
-                config.post_load();
-                config
-            }
-            Err(_) => Self::default(),
+        let contents = fs::read_to_string(config_path()).unwrap_or_default();
+        let mut config = Self::parse(&contents);
+        if config.terminal.is_empty() {
+            config.terminal = detect_terminal();
         }
+        config
+    }
+
+    fn parse(contents: &str) -> Self {
+        let mut config: AppConfig = serde_json::from_str(contents).unwrap_or_default();
+        // Migrate old "tag:server,tag:arch" format to "server,arch"
+        if config.tailscale_tags.contains("tag:") {
+            config.tailscale_tags = config
+                .tailscale_tags
+                .split(',')
+                .map(|t| t.trim().strip_prefix("tag:").unwrap_or(t.trim()))
+                .collect::<Vec<_>>()
+                .join(",");
+        }
+        config
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -114,22 +96,6 @@ impl AppConfig {
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         fs::write(&path, json).map_err(|e| e.to_string())
     }
-
-    fn post_load(&mut self) {
-        // Migrate old "tag:server,tag:arch" format to "server,arch"
-        if self.tailscale_tags.contains("tag:") {
-            self.tailscale_tags = self
-                .tailscale_tags
-                .split(',')
-                .map(|t| t.trim().strip_prefix("tag:").unwrap_or(t.trim()))
-                .collect::<Vec<_>>()
-                .join(",");
-        }
-        // Auto-detect terminal if empty
-        if self.terminal.is_empty() {
-            self.terminal = detect_terminal();
-        }
-    }
 }
 
 fn detect_terminal() -> String {
@@ -139,4 +105,24 @@ fn detect_terminal() -> String {
         }
     }
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_settings_take_their_defaults_and_unknown_ones_are_ignored() {
+        let config = AppConfig::parse(r#"{ "noconfirm": true, "theme": "dark" }"#);
+        assert!(config.noconfirm);
+        assert!(config.hold_terminal && config.warn_partial_updates);
+        assert_eq!(config.check_interval_minutes, 60);
+        assert_eq!(config.tailscale_tags, "server,arch");
+    }
+
+    #[test]
+    fn old_tag_prefixes_are_dropped() {
+        let config = AppConfig::parse(r#"{ "tailscale_tags": "tag:server, tag:arch" }"#);
+        assert_eq!(config.tailscale_tags, "server,arch");
+    }
 }
