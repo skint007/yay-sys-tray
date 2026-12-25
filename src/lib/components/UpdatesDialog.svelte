@@ -1,20 +1,11 @@
 <script lang="ts">
-  import { onMount, onDestroy } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { listen } from "@tauri-apps/api/event";
-  import type { CheckResult, HostResult, UpdateInfo } from "../types";
-  import {
-    getConfig,
-    saveConfig,
-    getCheckResult,
-    runRemove,
-    runRemoteRemove,
-    runLocalUpdate,
-    runRemoteUpdate,
-    runLocalUpdatePackages,
-    runRemoteUpdatePackages,
-    runUpdateSelected,
-  } from "../ipc";
-  import { repoRank, repoColorVar, AUR_REPO, UNKNOWN_REPO } from "../repo";
+  import type { Fleet, LaunchRequest, UpdateInfo } from "../types";
+  import { getConfig, getFleet, launch, saveConfig } from "../ipc";
+  import { repoColorVar } from "../repo";
+  import * as plans from "../updatePlan";
+  import { LOCAL, type Step } from "../updatePlan";
   import UpdateCard from "./UpdateCard.svelte";
   import PartialUpdateWarning from "./PartialUpdateWarning.svelte";
   import Reticle from "./Reticle.svelte";
@@ -22,264 +13,81 @@
   import WindowControls from "./WindowControls.svelte";
   import OverflowMenu from "./OverflowMenu.svelte";
 
-  type ScanStatus = "queued" | "checking" | "done" | "error";
-
   let {
     onclose,
     onnavigate,
     onquit,
-    onupdatelaunched,
-    previewChecking,
   }: {
     onclose: () => void;
     onnavigate?: (view: "settings" | "about") => void;
     onquit?: () => void;
-    // Reports that an update was launched from here. The parent owns that fact
-    // because this component is unmounted while the user is in Settings or
-    // About, which would otherwise forget it mid-update.
-    onupdatelaunched?: () => void;
-    // Dev-only: seed the "checking" view for the preview harness (no IPC).
-    previewChecking?: {
-      hosts: { key: string; name: string }[];
-      status: Record<string, ScanStatus>;
-      counts: Record<string, number>;
-      startedSecAgo?: number;
-    };
   } = $props();
 
-  type Host = {
-    key: string;
-    name: string;
-    updates: UpdateInfo[];
-    needsRestart: boolean;
-    restartPkgs: string[];
-    checkable: boolean;
-    /** Updates listed for this host that nothing here can apply — AUR packages
-     * on a host with no AUR helper. Kept out of every count of pending work. */
-    blockedPkgs: Set<string>;
-  };
+  // What the backend knows, and what the user has picked from it. Every rule
+  // about the latter lives in updatePlan.ts.
+  let fleet = $state.raw<Fleet | null>(null);
+  let plan = $state.raw(plans.newPlan());
 
-  let localResult = $state<CheckResult | null>(null);
-  let remoteHosts = $state<HostResult[]>([]);
-  let loading = $state(true);
-
-  // Surface #6 — live "checking" state, driven by backend scan-progress events.
-  let checking = $state(false);
-  let scanHosts = $state<{ key: string; name: string }[]>([]);
-  let scanStatus = $state<Record<string, ScanStatus>>({});
-  let scanCounts = $state<Record<string, number>>({});
-  let checkStartAt = $state(0);
-  let elapsed = $state(0);
-
-  let activeKey = $state("");
-  let checkedHosts = $state<string[]>([]);
-  let selectedByHost = $state<Record<string, string[]>>({});
   let density = $state<"roomy" | "compact">("roomy");
   let search = $state("");
   let primaryMenu = $state(false);
   let showDeps = $state<{ pkg: string; reverse: boolean; repo: string; host: string | null } | null>(null);
-  let warnPartialUpdates = $state(true);
-  // An update held back by the partial-update warning. Snapshotted rather than
-  // re-read on confirm: a re-check can land while the dialog waits and move the
-  // active host or its selection.
-  let pending = $state<{
-    key: string;
-    name: string;
-    packages: string[];
-    total: number;
-    restart: boolean;
-  } | null>(null);
+  let launchError = $state("");
 
-  let hosts = $derived.by<Host[]>(() => {
-    const list: Host[] = [];
-    const lu = localResult?.updates ?? [];
-    if (lu.length > 0) {
-      list.push({
-        key: "local",
-        name: "Local",
-        updates: lu,
-        needsRestart: localResult?.needs_restart ?? false,
-        restartPkgs: localResult?.restart_packages ?? [],
-        checkable: false,
-        // This machine runs its updates through yay, so nothing local is ever
-        // blocked for want of a helper.
-        blockedPkgs: new Set(),
-      });
-    }
-    for (const h of remoteHosts) {
-      if (h.updates.length > 0) {
-        const blockedPkgs = new Set(
-          h.aur_helper_missing
-            ? h.updates.filter((u) => u.repository === AUR_REPO).map((u) => u.package)
-            : [],
-        );
-        list.push({
-          key: h.hostname,
-          name: h.hostname,
-          updates: h.updates,
-          needsRestart: h.needs_restart,
-          restartPkgs: h.restart_packages,
-          // A host with nothing applicable gets no bulk checkbox: "Update All
-          // Remote" would open a terminal for it that could do nothing.
-          checkable: h.updates.length > blockedPkgs.size,
-          blockedPkgs,
-        });
-      }
-    }
-    return list;
-  });
+  let scan = $derived(fleet?.scan ?? null);
+  let hosts = $derived(plans.listed(fleet?.hosts ?? []));
+  let activeHost = $derived(hosts.find((h) => h.key === plan.activeHost));
+  let selected = $derived(plan.selected[plan.activeHost] ?? []);
+  let grouped = $derived(plans.group(activeHost, search));
+  let primary = $derived(plans.primary(plan, hosts));
+  let selectAll = $derived(plans.coverage(grouped.visible, selected));
 
-  /** Updates on a host that this app can actually apply. */
-  function actionable(h: Host): number {
-    return h.updates.length - h.blockedPkgs.size;
-  }
-
-  // Every host that has AUR updates it can't apply. Named fleet-wide like the
-  // AUR-failure banner, so the reason is visible before the user clicks Update
-  // and finds pacman reporting "there is nothing to do".
-  let helperMissing = $derived.by(() => {
-    const out: { name: string; count: number }[] = [];
-    for (const h of hosts) {
-      if (h.blockedPkgs.size > 0) out.push({ name: h.name, count: h.blockedPkgs.size });
-    }
-    return out;
-  });
-  let blockedTotal = $derived(helperMissing.reduce((s, h) => s + h.count, 0));
-
-  // Every host whose AUR half failed, local or remote. Collected fleet-wide
-  // rather than per selected host: a host with an AUR error and no repo updates
-  // never enters the sidebar, so a per-host banner would never show it.
-  let aurFailures = $derived.by(() => {
-    const out: { name: string; error: string }[] = [];
-    if (localResult?.aur_error) out.push({ name: "Local", error: localResult.aur_error });
-    for (const h of remoteHosts) {
-      // A host we couldn't reach at all already reports that as its error; its
-      // AUR result is meaningless and would only crowd the banner.
-      if (h.aur_error && !h.error) out.push({ name: h.hostname, error: h.aur_error });
-    }
-    return out;
-  });
-
-  // The AUR query for every host runs from this machine, so one outage sets the
-  // error on all of them at once — the multi-host case is the common one, and
-  // dropping the reason there would leave it visible nowhere in the UI.
-  let aurSummary = $derived.by(() => {
-    if (aurFailures.length === 0) return null;
-    const names = aurFailures.map((f) => f.name).join(", ");
-    const shared = aurFailures.every((f) => f.error === aurFailures[0].error);
-    return { count: aurFailures.length, names, error: aurFailures[0].error, shared };
-  });
-
-  // The header pill counts pending work, so blocked updates are excluded — they
-  // are reported separately rather than inflating a number the user can't act
-  // on. listedCount keeps the "up to date" screen honest: a host whose only
-  // updates are blocked still has something to show.
-  let totalCount = $derived(hosts.reduce((s, h) => s + actionable(h), 0));
-  let listedCount = $derived(hosts.reduce((s, h) => s + h.updates.length, 0));
-  let multiHost = $derived(hosts.length > 1);
-  // Any remote host was scanned this run — the Tailscale feature is in play, so
-  // the active device stays worth naming even after the sidebar collapses.
-  let remoteInPlay = $derived(remoteHosts.length > 0);
-  // Remote hosts carry the bulk-update checkboxes; local updates via the
-  // primary button, so it has no checkbox and is excluded from "select all".
-  let checkableHosts = $derived(hosts.filter((h) => h.checkable));
+  let bulkHosts = $derived(plans.bulkHosts(hosts));
   let allHostsChecked = $derived(
-    checkableHosts.length > 0 && checkableHosts.every((h) => checkedHosts.includes(h.key)),
+    bulkHosts.length > 0 && bulkHosts.every((h) => plan.checkedHosts.includes(h.key)),
   );
-  let someHostsChecked = $derived(checkableHosts.some((h) => checkedHosts.includes(h.key)));
-  let hostsIndeterminate = $derived(someHostsChecked && !allHostsChecked);
-  let activeHost = $derived(hosts.find((h) => h.key === activeKey) ?? hosts[0]);
-  let activeSelected = $derived(selectedByHost[activeKey] ?? []);
 
-  type RepoGroup = { name: string; updates: UpdateInfo[] };
+  // The header pill counts pending work, so blocked updates are excluded: they
+  // are reported separately rather than inflating a number nobody can act on.
+  let totalCount = $derived(hosts.reduce((sum, h) => sum + plans.actionable(h).length, 0));
+  let multiHost = $derived(hosts.length > 1);
+  // The active device stays worth naming even after the sidebar collapses, as
+  // long as any remote host is being watched.
+  let remoteInPlay = $derived((fleet?.hosts ?? []).some((h) => h.key !== LOCAL));
 
-  let grouped = $derived.by(() => {
-    const h = activeHost;
-    if (!h)
-      return {
-        restart: [] as UpdateInfo[],
-        repos: [] as RepoGroup[],
-        blocked: [] as UpdateInfo[],
-        visible: [] as UpdateInfo[],
-      };
-    const q = search.toLowerCase();
-    const ups = h.updates.filter((u) => !q || u.package.toLowerCase().includes(q));
-    const rset = new Set(h.restartPkgs);
-    const byName = (a: UpdateInfo, b: UpdateInfo) => a.package.localeCompare(b.package);
-    const restart: UpdateInfo[] = [];
-    const blocked: UpdateInfo[] = [];
-    const byRepo = new Map<string, UpdateInfo[]>();
-    for (const u of ups) {
-      // Checked before the restart split: an AUR kernel on a helperless host is
-      // still not something this app can apply, so it must not land in a group
-      // whose packages can be selected.
-      if (h.blockedPkgs.has(u.package)) {
-        blocked.push(u);
-        continue;
-      }
-      if (rset.has(u.package)) {
-        restart.push(u);
-        continue;
-      }
-      const repo = u.repository || UNKNOWN_REPO;
-      const group = byRepo.get(repo);
-      if (group) group.push(u);
-      else byRepo.set(repo, [u]);
-    }
-    restart.sort(byName);
-    blocked.sort(byName);
-    const repos = [...byRepo.entries()]
-      .map(([name, updates]) => ({ name, updates: updates.sort(byName) }))
-      .sort((a, b) => repoRank(a.name) - repoRank(b.name) || a.name.localeCompare(b.name));
-    // `visible` drives select-all and the selection count, so blocked rows stay
-    // out of it — selecting one would build an update that does nothing.
-    return { restart, repos, blocked, visible: [...restart, ...repos.flatMap((r) => r.updates)] };
+  // Hosts that couldn't be checked. None of them may pass for up to date.
+  let problems = $derived.by(() => {
+    const out = (fleet?.hosts ?? [])
+      .filter((h) => h.error)
+      .map((h) => ({ name: h.name, error: h.error! }));
+    if (fleet?.discovery_error) out.push({ name: "Remote hosts", error: fleet.discovery_error });
+    return out;
   });
 
-  let visiblePkgs = $derived(grouped.visible.map((u) => u.package));
-  let selectedSet = $derived(new Set(activeSelected));
-  let selCount = $derived(activeSelected.length);
-  let allSelected = $derived(visiblePkgs.length > 0 && visiblePkgs.every((p) => selectedSet.has(p)));
-  let pkgsIndeterminate = $derived(!allSelected && visiblePkgs.some((p) => selectedSet.has(p)));
-  // Every update on the active host this app can apply, unfiltered by the
-  // search box: selections survive the filter, so completeness has to be judged
-  // against the whole host. Blocked updates are left out — they can't be
-  // selected, so counting them would put a complete selection out of reach on a
-  // helperless host, and the full upgrade there already reports the AUR updates
-  // it can't apply.
-  let actionablePkgs = $derived(
-    activeHost
-      ? activeHost.updates
-          .filter((u) => !activeHost.blockedPkgs.has(u.package))
-          .map((u) => u.package)
-      : [],
-  );
-  // The selection covers everything the host has to offer, so the user asked
-  // for a full upgrade by another route. Compared by name rather than by count:
-  // a re-check can swap one update for another between renders, which leaves
-  // the count intact while the selection no longer covers the host.
-  let completeSelection = $derived(
-    actionablePkgs.length > 0 && actionablePkgs.every((p) => selectedSet.has(p)),
-  );
-  // A selection that leaves some of the host's updates behind — a partial
-  // upgrade, which is what the warning dialog is about. It is the exact
-  // complement of a complete selection, so the warning and the routing above
-  // can never disagree about whether an update is the whole host.
-  let partialUpdate = $derived(selCount > 0 && !completeSelection);
-  let primaryLabel = $derived.by(() => {
-    if (!activeHost) return "Update";
-    // A complete selection runs the same full upgrade the button runs with
-    // nothing selected, so it says so.
-    const full = selCount === 0 || completeSelection;
-    const base = full ? "Update All" : "Update Selected";
-    const suffix = activeHost.needsRestart ? " & Restart" : "";
-    const count = full ? actionable(activeHost) : selCount;
-    return `${base}${suffix} (${count})`;
+  // Hosts whose AUR half alone failed. Collected fleet-wide rather than per
+  // selected host: a host with an AUR error and no repo updates never enters
+  // the sidebar, so a per-host banner would never show it. The AUR is queried
+  // from this machine, so one outage usually sets the same error on all.
+  let aurSummary = $derived.by(() => {
+    const failures = (fleet?.hosts ?? []).filter((h) => h.aur_error && !h.error);
+    if (failures.length === 0) return null;
+    const error = failures[0].aur_error;
+    return {
+      count: failures.length,
+      names: failures.map((h) => h.name).join(", "),
+      error,
+      shared: failures.every((h) => h.aur_error === error),
+    };
   });
-  // Nothing left to apply on this host — every update it has needs an AUR
-  // helper it doesn't have. Running the update anyway is what made pacman
-  // report "there is nothing to do" (#29).
-  let primaryDisabled = $derived(!!activeHost && selCount === 0 && actionable(activeHost) === 0);
+
+  // Hosts with AUR updates they can't apply. Named up front, so the reason is
+  // visible before the user clicks Update.
+  let helperMissing = $derived(
+    hosts
+      .map((h) => ({ name: h.name, count: plans.blockedCount(h) }))
+      .filter((h) => h.count > 0),
+  );
+  let blockedTotal = $derived(helperMissing.reduce((sum, h) => sum + h.count, 0));
   let blockedReason = $derived(
     activeHost
       ? `yay is not installed on ${activeHost.name}, so this AUR update cannot be applied from here`
@@ -288,309 +96,142 @@
 
   // Checking-view aggregates.
   let scanDone = $derived(
-    scanHosts.filter((h) => scanStatus[h.key] === "done" || scanStatus[h.key] === "error").length,
+    (scan?.hosts ?? []).filter((h) => h.progress === "done" || h.progress === "error").length,
   );
-  let scanTotal = $derived(scanHosts.length);
-  let updatesSoFar = $derived(Object.values(scanCounts).reduce((a, b) => a + b, 0));
-  let startedLabel = $derived.by(() => {
-    const s = elapsed;
-    if (s < 60) return `Started ${s}s ago`;
-    return `Started ${Math.floor(s / 60)}m ${s % 60}s ago`;
-  });
+  let scanPending = $derived((scan?.hosts ?? []).reduce((sum, h) => sum + h.pending, 0));
 
-  function beginChecking(hosts: { key: string; name: string }[]) {
-    // Results are about to be replaced, so anything the warning is holding is
-    // already on its way out — drop it now rather than let it be confirmed
-    // against numbers the scan has superseded.
-    pending = null;
-    scanHosts = hosts;
-    const st: Record<string, ScanStatus> = {};
-    for (const h of hosts) st[h.key] = "queued";
-    scanStatus = st;
-    scanCounts = {};
-    checkStartAt = Date.now();
-    elapsed = 0;
-    checking = true;
-  }
-
-  // Tick the "Started Ns ago" readout while a scan is running.
+  // Tick the "Started Ns ago" readout while a scan is running. Counted on from
+  // the backend's figure, so a window opened mid-scan shows the real one.
+  let scanStartedAt = 0;
+  let elapsed = $state(0);
   $effect(() => {
-    if (!checking) return;
-    const id = setInterval(() => {
-      elapsed = Math.max(0, Math.round((Date.now() - checkStartAt) / 1000));
-    }, 1000);
+    if (!scan) return;
+    scanStartedAt = Date.now() - scan.elapsed_seconds * 1000;
+    const tick = () => (elapsed = Math.max(0, Math.round((Date.now() - scanStartedAt) / 1000)));
+    tick();
+    const id = setInterval(tick, 1000);
     return () => clearInterval(id);
   });
+  let startedLabel = $derived(
+    elapsed < 60
+      ? `Started ${elapsed}s ago`
+      : `Started ${Math.floor(elapsed / 60)}m ${elapsed % 60}s ago`,
+  );
 
-  $effect(() => {
-    // Keep an active host selected once data arrives.
-    if (hosts.length > 0 && !hosts.some((h) => h.key === activeKey)) {
-      activeKey = hosts[0].key;
-    }
-  });
-
-  // Prune stale selections when the host set changes — e.g. a re-check drops a
-  // host that went offline or has no updates left after updating. Otherwise a
-  // removed host keeps inflating the "Update All Remote (N)" count (and would
-  // still be acted on by runRemoteBulk).
-  $effect(() => {
-    // A warning the re-check has overtaken — its host is gone, or no longer
-    // offers what the snapshot names — describes an update that can no longer
-    // run as confirmed. Drop it rather than let it be confirmed.
-    if (pending) {
-      const host = hosts.find((h) => h.key === pending!.key);
-      const offered = new Set(host?.updates.map((u) => u.package) ?? []);
-      const intact =
-        !!host &&
-        actionable(host) === pending.total &&
-        pending.packages.every((p) => offered.has(p));
-      if (!intact) pending = null;
-    }
-
-    // Checked against the selectable hosts, not just the listed ones: a
-    // re-check can find a host has nothing left to apply, and it must not stay
-    // in the bulk update after that.
-    const selectableKeys = new Set(checkableHosts.map((h) => h.key));
-    const prunedChecked = checkedHosts.filter((k) => selectableKeys.has(k));
-    if (prunedChecked.length !== checkedHosts.length) {
-      checkedHosts = prunedChecked;
-    }
-
-    for (const key of Object.keys(selectedByHost)) {
-      const host = hosts.find((h) => h.key === key);
-      if (!host) {
-        delete selectedByHost[key];
-        continue;
+  // Fetch the fleet again. A scan announces a change per host, so requests that
+  // arrive while one is out are folded into a single follow-up.
+  let fetching = false;
+  let stale = false;
+  async function refresh() {
+    stale = true;
+    if (fetching) return;
+    fetching = true;
+    try {
+      while (stale) {
+        stale = false;
+        const next = await getFleet();
+        if (next.scan) plan = plans.scanStarted(plan);
+        plan = plans.reconcile(plan, next.hosts, next.rechecking);
+        fleet = next;
       }
-      // Also drop any selected packages the host no longer offers — including
-      // ones a re-check has since found to be unapplicable there.
-      const offered = new Set(
-        host.updates.filter((u) => !host.blockedPkgs.has(u.package)).map((u) => u.package),
-      );
-      const cur = selectedByHost[key];
-      const pruned = cur.filter((p) => offered.has(p));
-      if (pruned.length !== cur.length) selectedByHost[key] = pruned;
+    } catch (e) {
+      console.error("Failed to load the fleet:", e);
+    } finally {
+      fetching = false;
     }
+  }
+
+  let destroyed = false;
+  let unlisten: (() => void) | null = null;
+  onDestroy(() => {
+    destroyed = true;
+    unlisten?.();
   });
 
   onMount(async () => {
-    // Preview harness: seed the checking view directly, no Tauri runtime.
-    if (previewChecking) {
-      scanHosts = previewChecking.hosts;
-      scanStatus = { ...previewChecking.status };
-      scanCounts = { ...previewChecking.counts };
-      checkStartAt = Date.now() - (previewChecking.startedSecAgo ?? 0) * 1000;
-      elapsed = previewChecking.startedSecAgo ?? 0;
-      checking = true;
-      return;
-    }
-
     // Before the results, so the update controls are never live while the
-    // partial-update warning is still on its default — someone who turned it
-    // off would otherwise be warned anyway if they were quick enough.
+    // partial-update warning is still on its default.
     try {
-      const cfg = await getConfig();
-      warnPartialUpdates = cfg.warn_partial_updates !== false;
+      const config = await getConfig();
+      plan = { ...plan, warnPartial: config.warn_partial_updates };
     } catch (e) {
       console.error("Failed to load config:", e);
     }
-
-    await loadResults();
-    // Register the scan-progress listeners. onMount's async return value is a
-    // Promise, which Svelte ignores for cleanup, so the unlisteners are torn
-    // down from onDestroy below instead — otherwise every reopen leaks 5
-    // handlers that keep firing into destroyed instances.
-    unlisteners = await Promise.all([
-      listen<{ hosts: { key: string; name: string }[] }>("check-started", (e) =>
-        beginChecking(e.payload.hosts),
-      ),
-      listen<string>("check-host-start", (e) => {
-        scanStatus = { ...scanStatus, [e.payload]: "checking" };
-      }),
-      listen<{ key: string; count: number; needs_restart: boolean; error: boolean }>(
-        "check-host-done",
-        (e) => {
-          const { key, count, error } = e.payload;
-          scanStatus = { ...scanStatus, [key]: error ? "error" : "done" };
-          scanCounts = { ...scanCounts, [key]: count };
-        },
-      ),
-      listen("check-complete", () => {
-        checking = false;
-        loadResults();
-      }),
-      listen("check-error", () => {
-        checking = false;
-        loadResults();
-      }),
-      // A finished update triggers a targeted re-check of that host, which
-      // emits no check-started — so this is the only notice the dialog gets
-      // that a pending warning is about to be describing superseded results.
-      // Scoped to the host that finished: another host's update says nothing
-      // about the one the warning is holding.
-      listen<{ scope: string }>("update-finished", (e) => {
-        if (pending && e.payload.scope === pending.key) pending = null;
-      }),
-    ]);
+    // Listening first, so no change can fall between the two.
+    const stop = await listen("fleet-changed", refresh);
+    if (destroyed) return stop();
+    unlisten = stop;
+    await refresh();
   });
 
-  let unlisteners: Array<() => void> = [];
-  onDestroy(() => unlisteners.forEach((un) => un()));
-
-  async function loadResults() {
-    loading = true;
-    try {
-      const result = await getCheckResult();
-      if (result) {
-        localResult = result.local;
-        remoteHosts = result.remote;
+  async function run(requests: LaunchRequest[]) {
+    launchError = "";
+    for (const request of requests) {
+      try {
+        await launch(request);
+      } catch (e) {
+        launchError = String(e);
       }
-    } catch (e) {
-      console.error("Failed to load check results:", e);
-    }
-    loading = false;
-  }
-
-  function toggleHostCheck(key: string) {
-    checkedHosts = checkedHosts.includes(key)
-      ? checkedHosts.filter((k) => k !== key)
-      : [...checkedHosts, key];
-  }
-
-  function toggleAllHosts() {
-    checkedHosts = allHostsChecked ? [] : checkableHosts.map((h) => h.key);
-  }
-
-  function togglePackage(pkg: string) {
-    const cur = selectedByHost[activeKey] ?? [];
-    selectedByHost[activeKey] = cur.includes(pkg) ? cur.filter((p) => p !== pkg) : [...cur, pkg];
-  }
-
-  // Only add/remove the packages currently visible under the search filter —
-  // selections of filtered-out packages must survive so "Update Selected" acts
-  // on the full set the user built, not just what's on screen.
-  function setSelected(pkgs: string[], on: boolean) {
-    const cur = selectedByHost[activeKey] ?? [];
-    if (on) {
-      const set = new Set(cur);
-      for (const p of pkgs) set.add(p);
-      selectedByHost[activeKey] = [...set];
-    } else {
-      const drop = new Set(pkgs);
-      selectedByHost[activeKey] = cur.filter((p) => !drop.has(p));
     }
   }
 
-  function toggleSelectAll() {
-    setSelected(visiblePkgs, !allSelected);
-  }
-
-  // A group header's checkbox covers only that group's visible rows, so the
-  // top-level select-all and the group boxes stay consistent with each other:
-  // every group checked === all checked.
-  function groupState(updates: UpdateInfo[]) {
-    const n = updates.reduce((acc, u) => acc + (selectedSet.has(u.package) ? 1 : 0), 0);
-    return { all: updates.length > 0 && n === updates.length, some: n > 0 && n < updates.length };
-  }
-
-  function toggleGroup(updates: UpdateInfo[]) {
-    setSelected(
-      updates.map((u) => u.package),
-      !groupState(updates).all,
-    );
-  }
-
-  function handleRemove(pkg: string, flags: string) {
-    const p =
-      activeKey === "local"
-        ? runRemove(pkg, flags)
-        : runRemoteRemove(activeKey, pkg, flags);
-    p.catch((e) => console.error("remove failed:", e));
+  function take(step: Step) {
+    plan = step.plan;
+    if (step.launch) run([step.launch]);
   }
 
   function runPrimary(restart: boolean) {
     primaryMenu = false;
-    if (warnPartialUpdates && partialUpdate && activeHost) {
-      pending = {
-        key: activeKey,
-        name: activeHost.name,
-        packages: [...activeSelected],
-        total: actionable(activeHost),
-        restart,
-      };
-      return;
-    }
-    executePrimary(activeKey, activeSelected, restart, completeSelection);
+    take(plans.requestPrimary(plan, hosts, restart));
   }
 
   function confirmPartialUpdate(dontWarnAgain: boolean) {
-    const p = pending;
-    pending = null;
-    // Runs the snapshot taken when the warning opened, and runs it before
-    // persisting the preference: both the wait for the user and the config
-    // round-trip are long enough for a re-check to land and move the selection
-    // out from under the update they confirmed.
-    // Never a full upgrade: the warning only holds selections that leave part
-    // of the host behind.
-    if (p) executePrimary(p.key, p.packages, p.restart, false);
+    // Launched before the preference is saved: that round-trip is long enough
+    // for a re-check to change what is on offer.
+    take(plans.confirmPending(plan, dontWarnAgain));
     if (dontWarnAgain) stopWarningAboutPartialUpdates();
   }
 
   async function stopWarningAboutPartialUpdates() {
-    warnPartialUpdates = false;
     // Re-read before writing: the settings view shares this config file, so
-    // saving our stale copy would undo whatever was changed there.
+    // saving a stale copy would undo whatever was changed there.
     try {
-      const cfg = await getConfig();
-      cfg.warn_partial_updates = false;
-      await saveConfig(cfg);
+      const config = await getConfig();
+      config.warn_partial_updates = false;
+      await saveConfig(config);
     } catch (e) {
       console.error("Failed to save partial-update warning preference:", e);
     }
   }
 
-  /** Launch the update for a host. `full` routes a request that covers every
-   * update the host has through `yay -Syu` instead of a package list: the check
-   * runs against a throwaway database, so `yay -S <names>` upgrades those names
-   * against a possibly stale sync db and leaves behind anything published since
-   * the check (#37). The full upgrade syncs first and picks all of it up. */
-  function executePrimary(key: string, sel: string[], restart: boolean, full: boolean) {
-    // Reported here rather than from runPrimary: that one may only open the
-    // partial-update warning, and an update the user hasn't confirmed yet must
-    // not arm the auto-close.
-    onupdatelaunched?.();
-    if (!full && sel.length > 0) {
-      const p =
-        key === "local"
-          ? runLocalUpdatePackages(sel, restart)
-          : runRemoteUpdatePackages(key, sel, restart);
-      // The remote command rejects when the selection no longer matches that
-      // host's last check. Swallowing it entirely would mean the click opened
-      // no terminal and said nothing anywhere.
-      p.catch((e) => console.error("update failed:", e));
-    } else if (key === "local") {
-      runLocalUpdate(restart).catch(() => {});
-    } else {
-      runRemoteUpdate(key, restart).catch(() => {});
-    }
+  function handleRemove(pkg: string, flags: string) {
+    run([{ host: plan.activeHost, action: { kind: "remove", package: pkg, flags }, restart: false }]);
   }
 
-  function runRemoteBulk() {
-    onupdatelaunched?.();
-    // Each host reboots only if it actually needs a restart (backend decides).
-    runUpdateSelected(checkedHosts, true).catch(() => {});
+  function handleShowDeps(update: UpdateInfo, reverse: boolean) {
+    showDeps = {
+      pkg: update.package,
+      reverse,
+      repo: update.repository,
+      host: plan.activeHost === LOCAL ? null : plan.activeHost,
+    };
+  }
+
+  function toggleAll(updates: UpdateInfo[]) {
+    const on = !plans.coverage(updates, selected).all;
+    plan = plans.setPackages(plan, updates.map((u) => u.package), on);
   }
 </script>
 
 <div class="dialog">
   <header class="header" data-tauri-drag-region>
-    {#if checking}
+    {#if scan}
       <span class="title-spinner"></span>
     {:else}
       <Reticle size={20} />
     {/if}
     <span class="title">Available Updates</span>
-    {#if checking}
+    {#if scan}
       <span class="checking-pill">CHECKING…</span>
     {:else}
       <span class="count-pill">{totalCount}</span>
@@ -600,7 +241,7 @@
         </span>
       {/if}
       {#if !multiHost && remoteInPlay && activeHost}
-        <span class="active-host" class:reboot={activeHost.needsRestart}>
+        <span class="active-host" class:reboot={plans.needsRestart(activeHost)}>
           <span class="dot"></span>{activeHost.name}
         </span>
       {/if}
@@ -612,24 +253,42 @@
     </div>
   </header>
 
-  {#if checking}
+  {#if scan}
     <div class="progressbar" data-tauri-drag-region><span class="progressbar-seg"></span></div>
   {/if}
 
-  {#if !checking}
+  {#if fleet && !scan}
     <div class="search">
       <svg class="search-icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.3-4.3" /></svg>
       <input type="text" placeholder="Filter packages…" bind:value={search} />
     </div>
   {/if}
 
-  <!-- Rendered above the results so it shows whether or not any repo updates
-       were found — an AUR outage with an otherwise up-to-date system would
-       otherwise land on the "System is up to date" screen. -->
-  {#if !checking && !loading && aurSummary}
-    <div class="aur-error" role="status">
-      <span class="aur-error-dot"></span>
-      <span class="aur-error-text">
+  {#if launchError}
+    <div class="notice bad" role="alert">
+      <span class="notice-dot"></span>
+      <span class="notice-text">Nothing was launched. {launchError}</span>
+      <button class="notice-close" onclick={() => (launchError = "")} aria-label="Dismiss">×</button>
+    </div>
+  {/if}
+
+  <!-- Rendered above the results so they show whether or not any updates were
+       found: a host nobody could reach must not end on "up to date". -->
+  {#if fleet && !scan && problems.length > 0}
+    <div class="notice bad" role="status">
+      <span class="notice-dot"></span>
+      <span class="notice-text">
+        {#each problems as problem (problem.name)}
+          <span class="notice-line">{problem.name} could not be checked. {problem.error}</span>
+        {/each}
+      </span>
+    </div>
+  {/if}
+
+  {#if fleet && !scan && aurSummary}
+    <div class="notice" role="status">
+      <span class="notice-dot"></span>
+      <span class="notice-text">
         {#if aurSummary.count === 1}
           AUR check failed on {aurSummary.names} — AUR updates not shown. {aurSummary.error}
         {:else if aurSummary.shared}
@@ -646,10 +305,10 @@
   <!-- Says it before the user clicks Update, which is the whole point: the
        update itself can only report it afterwards, by which time the terminal
        has closed. -->
-  {#if !checking && !loading && helperMissing.length > 0}
-    <div class="aur-error" role="status">
-      <span class="aur-error-dot"></span>
-      <span class="aur-error-text">
+  {#if fleet && !scan && helperMissing.length > 0}
+    <div class="notice" role="status">
+      <span class="notice-dot"></span>
+      <span class="notice-text">
         {#if helperMissing.length === 1}
           {helperMissing[0].name} has {helperMissing[0].count} AUR update(s) that can't be applied
           from here — yay is not installed on it, and pacman can't upgrade AUR packages.
@@ -662,26 +321,26 @@
     </div>
   {/if}
 
-  {#if checking}
+  {#if scan}
     <div class="body checking-body">
-      {#if scanTotal > 1}
+      {#if scan.hosts.length > 1}
         <aside class="sidebar">
-          {#each scanHosts as h (h.key)}
-            <div class="scan-host" class:reboot={scanStatus[h.key] === "error"}>
-              {#if scanStatus[h.key] === "checking"}
+          {#each scan.hosts as h (h.key)}
+            <div class="scan-host" class:reboot={h.progress === "error"}>
+              {#if h.progress === "checking"}
                 <span class="scan-spinner"></span>
               {:else}
                 <span
                   class="dot"
-                  class:done={scanStatus[h.key] === "done"}
-                  class:err={scanStatus[h.key] === "error"}
+                  class:done={h.progress === "done"}
+                  class:err={h.progress === "error"}
                 ></span>
               {/if}
               <span class="host-name">{h.name}</span>
               <span class="scan-count">
-                {#if scanStatus[h.key] === "done"}{scanCounts[h.key] ?? 0}
-                {:else if scanStatus[h.key] === "checking"}···
-                {:else if scanStatus[h.key] === "error"}!
+                {#if h.progress === "done"}{h.pending}
+                {:else if h.progress === "checking"}···
+                {:else if h.progress === "error"}!
                 {:else}—{/if}
               </span>
             </div>
@@ -697,7 +356,11 @@
         </div>
         <div class="hero-title">Checking for updates…</div>
         <div class="hero-readout">
-          {scanDone} OF {scanTotal} HOSTS SCANNED · {updatesSoFar} UPDATES SO FAR
+          {#if scan.hosts.length === 0}
+            LOOKING FOR HOSTS
+          {:else}
+            {scanDone} OF {scan.hosts.length} HOSTS SCANNED · {scanPending} UPDATES SO FAR
+          {/if}
         </div>
       </main>
     </div>
@@ -706,41 +369,46 @@
       <span class="started">{startedLabel}</span>
       <button class="btn ghost cancel" onclick={onclose}>Cancel</button>
     </footer>
-  {:else if loading}
+  {:else if !fleet}
     <div class="centered"><span class="spinner"></span></div>
-  {:else if listedCount === 0}
-    <div class="centered muted">System is up to date</div>
+  {:else if !fleet.checked}
+    <div class="centered muted">Not checked yet</div>
+  {:else if hosts.length === 0}
+    <div class="centered muted">
+      {problems.length > 0 || aurSummary ? "No updates found by the checks that worked" : "System is up to date"}
+    </div>
   {:else}
     <div class="body">
       {#if multiHost}
         <aside class="sidebar">
-          {#if checkableHosts.length > 1}
+          {#if bulkHosts.length > 1}
             <div class="sidebar-head">
               <input
                 type="checkbox"
                 class="ys-check sm"
                 checked={allHostsChecked}
-                indeterminate={hostsIndeterminate}
-                onchange={toggleAllHosts}
+                indeterminate={!allHostsChecked && plan.checkedHosts.length > 0}
+                onchange={() => (plan = plans.toggleAllHosts(plan, hosts))}
                 aria-label="Select all hosts"
               />
               <span class="sidebar-head-label">All hosts</span>
             </div>
           {/if}
           {#each hosts as h (h.key)}
+            {@const blocked = plans.blockedCount(h)}
             <button
               class="host"
-              class:active={h.key === activeKey}
-              class:reboot={h.needsRestart}
-              onclick={() => (activeKey = h.key)}
+              class:active={h.key === plan.activeHost}
+              class:reboot={plans.needsRestart(h)}
+              onclick={() => (plan = plans.activate(plan, h.key))}
             >
-              {#if h.checkable}
+              {#if bulkHosts.includes(h)}
                 <input
                   type="checkbox"
                   class="ys-check sm"
-                  checked={checkedHosts.includes(h.key)}
+                  checked={plan.checkedHosts.includes(h.key)}
                   onclick={(e) => e.stopPropagation()}
-                  onchange={() => toggleHostCheck(h.key)}
+                  onchange={() => (plan = plans.toggleHost(plan, h.key))}
                   aria-label={`Select ${h.name}`}
                 />
               {:else}
@@ -748,15 +416,15 @@
               {/if}
               <span class="dot"></span>
               <span class="host-name">{h.name}</span>
-              {#if h.blockedPkgs.size > 0}
+              {#if blocked > 0}
                 <span
                   class="host-blocked"
-                  title={`${h.blockedPkgs.size} AUR update(s) need an AUR helper this host doesn't have`}
+                  title={`${blocked} AUR update(s) need an AUR helper this host doesn't have`}
                 >
-                  +{h.blockedPkgs.size}
+                  +{blocked}
                 </span>
               {/if}
-              <span class="host-count">{actionable(h)}</span>
+              <span class="host-count">{plans.actionable(h).length}</span>
             </button>
           {/each}
         </aside>
@@ -768,23 +436,23 @@
             <input
               type="checkbox"
               class="ys-check"
-              checked={allSelected}
-              indeterminate={pkgsIndeterminate}
-              onchange={toggleSelectAll}
+              checked={selectAll.all}
+              indeterminate={selectAll.some}
+              onchange={() => toggleAll(grouped.visible)}
               aria-label="Select all packages"
             />
             <span>SELECT ALL</span>
           </label>
-          <span class="sel-label">{selCount} selected</span>
+          <span class="sel-label">{selected.length} selected</span>
         </div>
         {#if grouped.restart.length > 0}
           <label class="section restart">
             <input
               type="checkbox"
               class="ys-check sm"
-              checked={groupState(grouped.restart).all}
-              indeterminate={groupState(grouped.restart).some}
-              onchange={() => toggleGroup(grouped.restart)}
+              checked={plans.coverage(grouped.restart, selected).all}
+              indeterminate={plans.coverage(grouped.restart, selected).some}
+              onchange={() => toggleAll(grouped.restart)}
               aria-label="Select all restart-required packages"
             />
             <span class="sdot"></span>RESTART REQUIRED
@@ -794,10 +462,10 @@
               update={u}
               restart
               compact={density === "compact"}
-              selected={activeSelected.includes(u.package)}
-              onToggle={() => togglePackage(u.package)}
+              selected={selected.includes(u.package)}
+              onToggle={() => (plan = plans.togglePackage(plan, u.package))}
               onremove={handleRemove}
-              onShowDeps={(reverse) => (showDeps = { pkg: u.package, reverse, repo: u.repository, host: activeKey === "local" ? null : activeKey })}
+              onShowDeps={(reverse) => handleShowDeps(u, reverse)}
             />
           {/each}
         {/if}
@@ -806,9 +474,9 @@
             <input
               type="checkbox"
               class="ys-check sm"
-              checked={groupState(r.updates).all}
-              indeterminate={groupState(r.updates).some}
-              onchange={() => toggleGroup(r.updates)}
+              checked={plans.coverage(r.updates, selected).all}
+              indeterminate={plans.coverage(r.updates, selected).some}
+              onchange={() => toggleAll(r.updates)}
               aria-label={`Select all ${r.name} packages`}
             />
             <span class="sdot"></span>{r.name.toUpperCase()}
@@ -818,10 +486,10 @@
             <UpdateCard
               update={u}
               compact={density === "compact"}
-              selected={activeSelected.includes(u.package)}
-              onToggle={() => togglePackage(u.package)}
+              selected={selected.includes(u.package)}
+              onToggle={() => (plan = plans.togglePackage(plan, u.package))}
               onremove={handleRemove}
-              onShowDeps={(reverse) => (showDeps = { pkg: u.package, reverse, repo: u.repository, host: activeKey === "local" ? null : activeKey })}
+              onShowDeps={(reverse) => handleShowDeps(u, reverse)}
             />
           {/each}
         {/each}
@@ -837,7 +505,7 @@
               {blockedReason}
               compact={density === "compact"}
               onremove={handleRemove}
-              onShowDeps={(reverse) => (showDeps = { pkg: u.package, reverse, repo: u.repository, host: activeKey === "local" ? null : activeKey })}
+              onShowDeps={(reverse) => handleShowDeps(u, reverse)}
             />
           {/each}
         {/if}
@@ -852,17 +520,17 @@
         </div>
       </div>
       <div class="foot-right">
-        {#if checkedHosts.length > 0}
-          <button class="btn cyan" onclick={runRemoteBulk}>Update All Remote ({checkedHosts.length})</button>
+        {#if plan.checkedHosts.length > 0}
+          <button class="btn cyan" onclick={() => run(plans.bulkLaunches(plan))}>Update All Remote ({plan.checkedHosts.length})</button>
         {/if}
-        <div class="split" class:split-caret={activeHost?.needsRestart}>
+        <div class="split" class:split-caret={primary.restart}>
           <button
             class="btn primary main"
-            disabled={primaryDisabled}
-            title={primaryDisabled ? "Nothing here can be applied from this machine" : undefined}
-            onclick={() => runPrimary(activeHost?.needsRestart ?? false)}
-          >{primaryLabel}</button>
-          {#if activeHost?.needsRestart}
+            disabled={primary.disabled}
+            title={primary.disabled ? "Nothing here can be applied from this machine" : undefined}
+            onclick={() => runPrimary(true)}
+          >{primary.label}</button>
+          {#if primary.restart}
             <button class="btn primary caret" onclick={() => (primaryMenu = !primaryMenu)} aria-label="More update options">
               <svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" /></svg>
             </button>
@@ -878,13 +546,13 @@
   {/if}
 </div>
 
-{#if pending}
+{#if plan.pending}
   <PartialUpdateWarning
-    selected={pending.packages.length}
-    total={pending.total}
-    host={pending.name}
+    selected={plan.pending.packages.length}
+    total={plan.pending.total}
+    host={plan.pending.hostName}
     onconfirm={confirmPartialUpdate}
-    oncancel={() => (pending = null)}
+    oncancel={() => (plan = plans.cancelPending(plan))}
   />
 {/if}
 
@@ -897,7 +565,7 @@
     if (e.key !== "Escape") return;
     // Dismiss whichever overlay is open first, rather than hiding the whole
     // window out from under it.
-    if (pending) pending = null;
+    if (plan.pending) plan = plans.cancelPending(plan);
     else if (showDeps) showDeps = null;
     else onclose();
   }}
@@ -965,21 +633,31 @@
   .active-host.reboot { color: var(--ys-danger); }
   .active-host.reboot .dot { background: var(--ys-danger); }
 
-  .aur-error {
+  .notice {
     display: flex; align-items: center; gap: 8px;
     margin: 0 18px 8px; padding: 8px 12px;
     border: 1px solid color-mix(in srgb, var(--ys-pending) 45%, transparent);
     background: color-mix(in srgb, var(--ys-pending) 12%, transparent);
     border-radius: 11px;
   }
-  .aur-error-dot {
+  .notice-dot {
     flex: none; width: 6px; height: 6px; border-radius: 50%;
     background: var(--ys-pending);
+  }
+  .notice.bad {
+    border-color: color-mix(in srgb, var(--ys-danger) 50%, transparent);
+    background: color-mix(in srgb, var(--ys-danger) 12%, transparent);
+  }
+  .notice.bad .notice-dot { background: var(--ys-danger); }
+  .notice-line { display: block; overflow-wrap: anywhere; }
+  .notice-close {
+    margin-left: auto; padding: 0 4px; border: none; background: none;
+    color: var(--ys-text-muted); font-size: 16px; line-height: 1; cursor: pointer;
   }
   /* The dot and border carry the warning color; the text itself stays on the
      normal text color, which is the only way it clears AA contrast against the
      tinted background at this size in the light theme. */
-  .aur-error-text {
+  .notice-text {
     font-family: var(--font-mono); font-size: 11px; line-height: 1.45;
     color: var(--ys-text);
   }

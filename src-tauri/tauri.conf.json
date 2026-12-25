@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "Yay Update Checker",
         "width": 900,
         "height": 620,

@@ -2,16 +2,21 @@ mod aur;
 mod checker;
 mod commands;
 mod config;
+mod emulator;
+mod fleet;
 mod icons;
+mod launch;
 #[cfg(target_os = "linux")]
 mod linux_renderer;
+mod remote_job;
+mod scan;
+mod ssh;
 mod system;
 mod tailscale;
-mod terminal;
 mod tray;
+mod window;
 
 use config::AppConfig;
-use tauri::Manager;
 use tokio::sync::RwLock;
 
 pub struct AppState {
@@ -20,7 +25,7 @@ pub struct AppState {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    if let Some(status) = terminal::run_remote_update_watcher_from_args() {
+    if let Some(status) = remote_job::run_watcher_from_args() {
         std::process::exit(status);
     }
 
@@ -37,20 +42,11 @@ pub fn run() {
         .manage(AppState {
             config: RwLock::new(config),
         })
-        .manage(tray::TrayState::new())
+        .manage(scan::Scanner::default())
+        .manage(tray::TrayState::default())
+        .manage(window::WindowSession::default())
         .setup(move |app| {
-            tray::setup_tray(app)?;
-
-            // Intercept window close to hide instead of quit
-            if let Some(window) = app.get_webview_window("main") {
-                let window_clone = window.clone();
-                window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        let _ = window_clone.hide();
-                    }
-                });
-            }
+            tray::setup(app)?;
 
             app.handle().plugin(
                 tauri_plugin_log::Builder::default()
@@ -65,7 +61,7 @@ pub fn run() {
             }
 
             // Start periodic update checks
-            tray::start_periodic_check(app.handle().clone());
+            scan::start_periodic(app.handle().clone());
 
             Ok(())
         })
@@ -73,14 +69,8 @@ pub fn run() {
             commands::get_config,
             commands::save_config,
             commands::start_check,
-            commands::get_check_result,
-            commands::run_local_update,
-            commands::run_remote_update,
-            commands::run_local_update_packages,
-            commands::run_remote_update_packages,
-            commands::run_remove,
-            commands::run_remote_remove,
-            commands::run_update_selected,
+            commands::get_fleet,
+            commands::launch,
             commands::is_arch_linux,
             commands::get_pactree,
             commands::discover_tailscale_tags,
@@ -88,6 +78,11 @@ pub fn run() {
             commands::manage_passwordless_updates,
             commands::get_version,
             commands::quit_app,
+            commands::get_session,
+            commands::window_ready,
+            commands::navigate,
+            commands::go_back,
+            commands::close_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

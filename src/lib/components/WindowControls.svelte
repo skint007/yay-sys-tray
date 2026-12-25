@@ -1,13 +1,14 @@
 <script lang="ts">
+  import { closeWindow } from "../ipc";
+
   // Custom window controls for the frameless window. Calls are lazy + guarded
   // so the browser preview (no Tauri runtime) doesn't error.
-  function ctl(action: "min" | "max" | "close") {
+  function ctl(action: "min" | "max") {
     import("@tauri-apps/api/window")
       .then(({ getCurrentWindow }) => {
         const w = getCurrentWindow();
         if (action === "min") w.minimize();
-        else if (action === "max") w.toggleMaximize();
-        else w.hide(); // tray app: close hides the window, tray stays
+        else w.toggleMaximize();
       })
       .catch(() => {});
   }
@@ -16,7 +17,7 @@
 <div class="wctl">
   <button class="dot min" title="Minimize" aria-label="Minimize" onclick={() => ctl("min")}></button>
   <button class="dot max" title="Maximize" aria-label="Maximize" onclick={() => ctl("max")}></button>
-  <button class="dot close" title="Close" aria-label="Close" onclick={() => ctl("close")}></button>
+  <button class="dot close" title="Close" aria-label="Close" onclick={() => closeWindow().catch(() => {})}></button>
 </div>
 
 <style>

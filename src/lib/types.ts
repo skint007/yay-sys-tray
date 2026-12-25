@@ -1,3 +1,6 @@
+// Shapes sent by the Rust side: checker.rs, fleet.rs, launch.rs, window.rs and
+// config.rs.
+
 export interface UpdateInfo {
   package: string;
   old_version: string;
@@ -5,41 +8,62 @@ export interface UpdateInfo {
   description: string;
   repository: string;
   url: string;
+  /** Applying this update calls for a reboot of its host. */
+  requires_restart: boolean;
+  /** Pending, but nothing here can apply it: an AUR package on a remote host
+   * without an AUR helper. Listed, never counted as work. */
+  blocked: boolean;
 }
 
-export interface RebootInfo {
-  needed: boolean;
-  running_kernel: string;
-  installed_kernel: string;
-}
-
-export interface CheckResult {
+/** What the last check learned about one host, this machine included. */
+export interface HostReport {
+  /** "local" or the tailnet hostname. */
+  key: string;
+  name: string;
   updates: UpdateInfo[];
-  needs_restart: boolean;
-  restart_packages: string[];
-  reboot_info: RebootInfo | null;
-  /** Set when the AUR could not be reached, so an outage never reads as "no
-   * AUR updates". Repo updates are still present alongside it. */
-  aur_error: string | null;
-}
-
-export interface HostResult {
-  hostname: string;
-  updates: UpdateInfo[];
-  needs_restart: boolean;
-  restart_packages: string[];
+  reboot_needed: boolean;
+  /** Why the host could not be checked at all. */
   error: string | null;
-  /** Set when this host's AUR check failed. Its repo updates are still listed
-   * alongside; mirrors CheckResult.aur_error for the local check. */
+  /** Why the AUR half failed. Repo updates are still listed alongside. */
   aur_error: string | null;
-  /** The host has AUR updates but no yay to apply them with, so they are listed
-   * as not applicable rather than as pending work. */
-  aur_helper_missing: boolean;
 }
 
-export interface FullCheckResult {
-  local: CheckResult | null;
-  remote: HostResult[];
+export type Progress = "queued" | "checking" | "done" | "error";
+
+export interface Scan {
+  elapsed_seconds: number;
+  hosts: { key: string; name: string; progress: Progress; pending: number }[];
+}
+
+export interface Fleet {
+  /** Whether any check has finished yet. Until then no hosts means nothing. */
+  checked: boolean;
+  hosts: HostReport[];
+  /** Why the tailnet couldn't say which remote hosts there are. */
+  discovery_error: string | null;
+  scan: Scan | null;
+  /** Hosts being checked again after a run on them ended. */
+  rechecking: string[];
+}
+
+export type Action =
+  | { kind: "update_all" }
+  | { kind: "update"; packages: string[] }
+  | { kind: "remove"; package: string; flags: string };
+
+export interface LaunchRequest {
+  host: string;
+  action: Action;
+  /** Reboot afterwards, if anything applied calls for it. */
+  restart: boolean;
+}
+
+export type View = "updates" | "settings" | "about";
+
+export interface Session {
+  /** null while the window is closed. */
+  view: View | null;
+  center: boolean;
 }
 
 export interface AppConfig {
@@ -52,7 +76,6 @@ export interface AppConfig {
   autostart: boolean;
   close_after_update: boolean;
   animations: boolean;
-  theme: string;
   passwordless_updates: boolean;
   restart_delay_seconds: number;
   tailscale_enabled: boolean;

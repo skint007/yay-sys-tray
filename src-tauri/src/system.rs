@@ -1,5 +1,9 @@
+use crate::ssh::{run_bounded, SshTarget};
 use std::path::Path;
+use std::time::Duration;
 use tokio::process::Command;
+
+const PACTREE_LIMIT: Duration = Duration::from_secs(30);
 
 pub fn is_arch_linux() -> bool {
     Path::new("/etc/arch-release").exists()
@@ -66,37 +70,34 @@ pub async fn restart_service() -> Result<(), String> {
     Ok(())
 }
 
+/// A package's dependency tree, on this machine or over SSH.
 pub async fn get_pactree(
     package: &str,
     reverse: bool,
-    ssh_target: &str,
-    timeout: u32,
+    host: Option<&SshTarget>,
 ) -> Result<String, String> {
-    let output = if ssh_target.is_empty() {
-        let mut args: Vec<&str> = Vec::new();
-        if reverse {
-            args.push("-r");
+    if !crate::checker::looks_like_package_name(package) {
+        return Err(format!("Not a package name: {package}"));
+    }
+    let mut argv = vec!["pactree"];
+    if reverse {
+        argv.push("-r");
+    }
+    argv.push(package);
+
+    // Bounded, or the spinner would hang forever on a host that never answers.
+    let output = match host {
+        None => {
+            let mut command = Command::new(argv[0]);
+            command.args(&argv[1..]);
+            run_bounded(command, None, PACTREE_LIMIT).await
         }
-        args.push(package);
-        Command::new("pactree")
-            .args(&args)
-            .output()
-            .await
-            .map_err(|e| e.to_string())?
-    } else {
-        // Reuse the shared SSH runner so remote pactree gets the same
-        // BatchMode/ConnectTimeout options and a hard wall-clock timeout —
-        // otherwise the dependency-tree spinner hangs forever on an
-        // unreachable or password-prompting host.
-        let remote = if reverse {
-            format!("pactree -r {package}")
-        } else {
-            format!("pactree {package}")
-        };
-        crate::tailscale::ssh_run(ssh_target, &remote, timeout)
-            .await
-            .map_err(|e| e.to_string())?
-    };
+        Some(ssh) => {
+            let limit = PACTREE_LIMIT + Duration::from_secs(ssh.connect_timeout.into());
+            ssh.run(&argv.join(" "), None, limit).await
+        }
+    }
+    .map_err(|e| e.to_string())?;
 
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
